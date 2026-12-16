@@ -1,0 +1,1472 @@
+import { AudioEngine, SfxName, TrackName } from "./audio";
+import * as A from "./sprites";
+import { getRound, LAST_ROUND, PLAYER_SPAWN, RoundData, Spawn } from "./levels";
+
+type Mode = "title" | "intro" | "play" | "ascent" | "gameover" | "ending";
+
+/** Five seconds of free play after a clear, then a slow ride to the next level. */
+const CLEAR_TIME = 300;
+const ASCENT_TIME = 180;
+
+/** The music speeds up as a level runs long, then the ghost arrives. */
+const TEMPO_1_TIME = 60;
+const TEMPO_2_TIME = 90;
+const GHOST_TIME = 180;
+const DARK_TIME = 218;
+const PLAYER_SPEED = 1.15;
+/** The ghost sits two seconds at each stop and doubles every third move. */
+const GHOST_SIT = 120;
+const GHOST_SPEED = PLAYER_SPEED * 0.22;
+const GHOST_FLOAT = 1.2;
+/** The skull floats in slowly, sits two seconds, then follows in straight lines. */
+const SKEL_SPEED = 0.5;
+const SKEL_SIT = 120;
+
+const LAND_FOOD: A.ItemKind[] = [
+  "banana", "orange", "peach", "watermelon", "grapes", "pineapple",
+  "cherry", "apple", "strawberry", "candy", "cake",
+];
+
+interface Box { x: number; y: number; w: number; h: number }
+
+interface Player {
+  index: number;
+  who: "bub" | "bob";
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  dir: number;
+  onGround: boolean;
+  jumping: boolean;
+  anim: number;
+  pose: A.Pose;
+  blowTimer: number;
+  strike: number;
+  cooldown: number;
+  invuln: number;
+  alive: boolean;
+  deathTimer: number;
+  boost: number;
+  score: number;
+  lives: number;
+}
+
+interface Bubble {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  t: number;
+  travel: number;
+  look: A.BubbleLook;
+  owner: number;
+  enemy?: { kind: A.EnemyKind; angry: boolean };
+  boss?: number;
+  letter?: string;
+  /** True once the bubble has reached the top and joined the cluster. */
+  cluster?: boolean;
+  special?: "fire";
+  popped: boolean;
+  /** Enemy bubbles only: one sideways way while a ledge blocks the rise. */
+  slide?: number;
+  /** Enemy bubbles only: frames spent blocked under a ledge. */
+  stuck?: number;
+}
+
+interface Enemy {
+  kind: A.EnemyKind;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  w: number;
+  h: number;
+  dir: number;
+  onGround: boolean;
+  t: number;
+  frame: number;
+  angry: boolean;
+  shoot: number;
+  alive: boolean;
+  boss: boolean;
+  hp: number;
+  hurt: number;
+  hop: number;
+  turn: number;
+  /** The ghost only flies in straight lines and cannot be bubbled. */
+  ghost?: boolean;
+  /** Ghost: how many straight moves it has made. */
+  moves?: number;
+  axis?: number;
+  /** Ghost: still floating out to its first resting place. */
+  arriving?: boolean;
+  /** Frames to wait on the ground after a jump before the next one. */
+  rest?: number;
+  /** White monsters only: which way it mirrors its partner. */
+  side?: number;
+  /** White monsters only: the mirrored pair it steps with. */
+  squad?: number;
+  /** Drunk bottles only: frames left lying on the floor asleep. */
+  sleep?: number;
+}
+
+/** A mirrored pair of white monsters shares one direction and one climb. */
+interface WhiteSquad {
+  dir: number;
+  look: number;
+  jump: number;
+  up: boolean;
+}
+
+interface Drop {
+  kind: A.ItemKind;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  t: number;
+  landed: boolean;
+  points: number;
+  /** A popped monster still in the air: the same sprite, blue and spinning. */
+  fly?: { kind: A.EnemyKind; angry: boolean };
+  /** Frames it has been flying, and the time it must stay up. */
+  flyT?: number;
+  flyMin?: number;
+}
+
+interface Shot {
+  kind: "rock" | "bottle" | "fire" | "laser" | "flame";
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  t: number;
+  friendly?: boolean;
+  owner?: number;
+}
+
+interface Particle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  max: number;
+  color: string;
+  size: number;
+  grav: number;
+}
+
+interface Popup {
+  text: string;
+  x: number;
+  y: number;
+  life: number;
+  color: string;
+}
+
+interface TitleBubble {
+  x: number;
+  y: number;
+  r: number;
+  speed: number;
+  phase: number;
+  color: string;
+}
+
+const FRUIT_POINTS = [500, 1000, 2000, 3000, 4000, 5000, 6000];
+
+/** The white monsters step at twice the old walk speed, with no stagger. */
+const WHITE_SPEED = 0.68;
+/** The drunk bottle walks slowly, with a lurch and a weave. */
+const DRUNK_SPEED = 0.1;
+/** A fallen bottle sleeps for five seconds. */
+const DRUNK_SLEEP = 300;
+
+const ROUND_NAMES = [
+  "FIRST TIDE", "STEPPING STONES", "PILLAR HALL", "THE WELL",
+  "THE HIVE", "TWIN SPIRES", "CRISS CROSS", "BUBBLE WEB",
+  "THE DROP", "THE GATE", "SPIRAL TOWER", "FINAL GATE",
+];
+
+const EXTEND_WORD = "EXT";
+const HISCORE_KEY = "bubble-tide-hiscore";
+
+const clamp = (v: number, lo: number, hi: number): number => (v < lo ? lo : v > hi ? hi : v);
+const overlap = (a: Box, b: Box): boolean => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+const rnd = (): number => Math.random();
+
+const LOOK_OF = (owner: number): A.BubbleLook => (owner === 0 ? "green" : "blue");
+const LOOK_COLOR: Record<A.BubbleLook, string> = {
+  green: "#5cff5c", blue: "#46d8ff", red: "#ff5a5a",
+  white: "#f0f0ff", fire: "#ff9c1a", water: "#5ab8ff", bolt: "#ffe23f",
+};
+
+export class Game {
+  private g: CanvasRenderingContext2D;
+  private audio: AudioEngine;
+  private mode: Mode = "title";
+  private paused = false;
+  private time = 0;
+  private acc = 0;
+  private last = 0;
+  private keys = new Set<string>();
+  private pressed = new Set<string>();
+
+  private round = 1;
+  private data: RoundData = getRound(1);
+  private players: Player[] = [];
+  private enemies: Enemy[] = [];
+  private bubbles: Bubble[] = [];
+  private drops: Drop[] = [];
+  private shots: Shot[] = [];
+  private particles: Particle[] = [];
+  private popups: Popup[] = [];
+  private titleBubbles: TitleBubble[] = [];
+
+  private highScore = 0;
+  private numPlayers = 1;
+  private selected = 1;
+  private modeTimer = 0;
+  private roundTime = 0;
+  private hurry = false;
+  private skelSpawned = false;
+  private frozenTimer = 0;
+  private letterTimer = 8;
+  private letters = 0;
+  private lettersSpawned = 0;
+  private trapCombo = 0;
+  private trapComboTimer = 0;
+  private shake = 0;
+  private blink = 0;
+  private banner = "";
+  private bannerTimer = 0;
+  private pendingMusic: TrackName | null = null;
+  private ceilingY = A.PLAY_Y + 32;
+  private cleared = false;
+  private clearTimer = 0;
+  private ascentT = 0;
+  private ascentFrom: Array<{ x: number; y: number }> = [];
+  private oldData: RoundData | null = null;
+  private blowCount = 0;
+  private levelTime = 0;
+  private ghostClock = 0;
+  private tempo = 1;
+  private ghostSpawned = false;
+  private darkLeft = 0;
+  private whiteSquads: WhiteSquad[] = [];
+
+  constructor(canvas: HTMLCanvasElement, audio: AudioEngine) {
+    const g = canvas.getContext("2d");
+    if (!g) throw new Error("no 2d context");
+    this.g = g;
+    this.g.imageSmoothingEnabled = false;
+    this.audio = audio;
+    try {
+      this.highScore = Number(localStorage.getItem(HISCORE_KEY) ?? "0") || 0;
+    } catch {
+      this.highScore = 0;
+    }
+    this.seedTitle();
+    this.audio.music("title");
+    window.addEventListener("keydown", (e) => this.onKey(e, true));
+    window.addEventListener("keyup", (e) => this.onKey(e, false));
+    window.addEventListener("blur", () => this.keys.clear());
+  }
+
+  start(): void {
+    this.last = performance.now();
+    const loop = (now: number): void => {
+      const dt = Math.min(0.1, (now - this.last) / 1000);
+      this.last = now;
+      this.acc += dt;
+      const step = 1 / 60;
+      let guard = 0;
+      while (this.acc >= step && guard < 6) {
+        this.step();
+        this.acc -= step;
+        guard++;
+      }
+      this.audio.update();
+      this.render();
+      requestAnimationFrame(loop);
+    };
+    requestAnimationFrame(loop);
+  }
+
+  // -------------------------------------------------------------------------
+  // input
+  // -------------------------------------------------------------------------
+
+  private onKey(e: KeyboardEvent, down: boolean): void {
+    const code = e.code;
+    const captured = [
+      "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space",
+      "KeyZ", "KeyX", "KeyA", "KeyD", "KeyK", "KeyL", "KeyP", "KeyM", "Enter", "Escape",
+    ];
+    if (captured.includes(code)) e.preventDefault();
+    if (down) {
+      if (!this.keys.has(code)) this.pressed.add(code);
+      this.keys.add(code);
+    } else {
+      this.keys.delete(code);
+    }
+    if (!down) return;
+    if (code === "KeyM") {
+      const m = this.audio.toggleMute();
+      this.pushPopup(m ? "SOUND OFF" : "SOUND ON", A.SCREEN_W / 2, 40, "#ffffff");
+    }
+    if (code === "KeyP" || code === "Escape") {
+      if (this.mode === "play" || this.mode === "intro") {
+        this.paused = !this.paused;
+        this.audio.sfx("coin");
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // state
+  // -------------------------------------------------------------------------
+
+  private seedTitle(): void {
+    const colors = ["#58ff8a", "#46d8ff", "#ffd23f", "#ff7ab0", "#b08bff", "#ffffff"];
+    this.titleBubbles = [];
+    for (let i = 0; i < 26; i++) {
+      this.titleBubbles.push({
+        x: rnd() * A.SCREEN_W,
+        y: rnd() * A.SCREEN_H,
+        r: 2 + Math.floor(rnd() * 6),
+        speed: 0.12 + rnd() * 0.35,
+        phase: rnd() * Math.PI * 2,
+        color: colors[Math.floor(rnd() * colors.length)],
+      });
+    }
+  }
+
+  private newPlayer(index: number): Player {
+    return {
+      index,
+      who: index === 0 ? "bub" : "bob",
+      x: 0, y: 0, vx: 0, vy: 0, dir: index === 0 ? 1 : -1,
+      onGround: false, jumping: false, anim: 0, pose: "walk0", blowTimer: 0, strike: 0, cooldown: 0,
+      invuln: 90, alive: true, deathTimer: 0, boost: 0, score: 0, lives: 3,
+    };
+  }
+
+  private startGame(num: number): void {
+    this.numPlayers = num;
+    this.players = [this.newPlayer(0)];
+    if (num === 2) this.players.push(this.newPlayer(1));
+    this.round = 1;
+    this.letters = 0;
+    this.lettersSpawned = 0;
+    this.trapCombo = 0;
+    this.trapComboTimer = 0;
+    this.audio.sfx("start");
+    // No level card on the first level. A bubble takes each dragon from the
+    // bottom of the screen and carries it up to the level, as at the end of
+    // a level.
+    const from = this.players.map((p) => ({
+      x: A.PLAY_X + A.PLAY_W / 2 - 8 + p.index * 20,
+      y: A.SCREEN_H - 26,
+    }));
+    this.beginRound(1, true);
+    this.ascentFrom = from;
+    this.ascentT = 0;
+    this.oldData = null;
+    this.mode = "ascent";
+    this.modeTimer = 0;
+  }
+
+  private beginRound(round: number, instant = false): void {
+    this.round = round;
+    this.data = getRound(round);
+    this.enemies = [];
+    this.whiteSquads = [];
+    this.bubbles = [];
+    this.drops = [];
+    this.shots = [];
+    this.particles = [];
+    this.popups = [];
+    this.roundTime = 0;
+    this.hurry = false;
+    this.skelSpawned = false;
+    this.frozenTimer = 0;
+    this.letterTimer = 10;
+    this.lettersSpawned = 0;
+    this.trapCombo = 0;
+    this.trapComboTimer = 0;
+    this.mode = instant ? "play" : "intro";
+    this.modeTimer = 0;
+    this.paused = false;
+    this.cleared = false;
+    this.clearTimer = 0;
+    this.oldData = null;
+    this.ascentFrom = [];
+    this.ascentT = 0;
+    this.levelTime = 0;
+    this.ghostClock = 0;
+    this.tempo = 1;
+    this.ghostSpawned = false;
+    this.darkLeft = 0;
+    this.audio.setRate(1);
+
+    for (const p of this.players) {
+      const s = PLAYER_SPAWN[p.index];
+      p.x = A.PLAY_X + s[0] * A.TILE;
+      p.y = A.PLAY_Y + s[1] * A.TILE - 16;
+      p.vx = 0;
+      p.vy = 0;
+      p.alive = true;
+      p.deathTimer = 0;
+      p.invuln = 100;
+      p.pose = "walk0";
+      p.jumping = false;
+      p.dir = p.index === 0 ? 1 : -1;
+    }
+
+    for (const s of this.data.spawns) this.spawnEnemy(s);
+    this.pairWhiteSquads();
+
+    if (this.data.boss) this.spawnBoss(3);
+
+    // Keep the level music silent during the first intro, then start it on
+    // the first playable frame. A ride up to a new level keeps the tune
+    // running: the music never stops between levels.
+    // Player bubbles never rise above the top platform row. They stop just
+    // under it and gather at the top centre.
+    let topRow = 99;
+    for (let y = 0; y <= 6; y++) {
+      for (let x = 0; x < A.COLS; x++) {
+        if (this.data.solids.has(y * A.COLS + x)) { topRow = Math.min(topRow, y); break; }
+      }
+    }
+    this.ceilingY = A.PLAY_Y + (topRow === 99 ? 0 : (topRow + 1) * A.TILE);
+    this.pendingMusic = this.data.boss ? "boss" : "game";
+    this.banner = this.data.boss ? "SUPER DRUNK" : ROUND_NAMES[(round - 1) % ROUND_NAMES.length] ?? "BUBBLE TIDE";
+    this.bannerTimer = instant ? 0 : 160;
+    if (instant) {
+      // The tune carries straight on into the new level. If the level track
+      // is already playing it keeps its place instead of starting again.
+      if (this.pendingMusic) this.audio.music(this.pendingMusic);
+      this.pendingMusic = null;
+    } else {
+      this.audio.music("none");
+    }
+  }
+
+  private spawnEnemy(spawn: Spawn, forceAngry = false): void {
+    // The bottle is one pixel taller than the other walkers.
+    const w = 14;
+    const h = spawn.kind === "drunk" ? 15 : 14;
+    this.enemies.push({
+      kind: spawn.kind,
+      x: A.PLAY_X + spawn.x * A.TILE + 4,
+      y: A.PLAY_Y + spawn.y * A.TILE - 16,
+      vx: 0,
+      vy: 0,
+      w, h,
+      dir: rnd() < 0.5 ? -1 : 1,
+      onGround: false,
+      t: 0,
+      frame: 0,
+      angry: forceAngry,
+      shoot: 60 + Math.floor(rnd() * 60),
+      alive: true,
+      boss: false,
+      hp: 1,
+      hurt: 0,
+      hop: 30,
+      turn: 0,
+    });
+  }
+
+  private spawnBoss(hp: number): void {
+    this.enemies.push({
+      kind: "drunk",
+      x: 116, y: 60, vx: 0, vy: 0, w: 22, h: 26,
+      dir: -1, onGround: false, t: 0, frame: 0,
+      angry: false, shoot: 90, alive: true, boss: true, hp, hurt: 0, hop: 60, turn: 0,
+    });
+  }
+
+  private addScore(index: number, amount: number, x: number, y: number, text?: string): void {
+    const p = this.players[index];
+    if (p) p.score += amount;
+    if (amount > 0) this.pushPopup(text ?? `+${amount}`, x, y, "#ffffff");
+    for (const pl of this.players) {
+      if (pl.score > this.highScore) {
+        this.highScore = pl.score;
+        try { localStorage.setItem(HISCORE_KEY, String(this.highScore)); } catch { /* private mode */ }
+      }
+    }
+  }
+
+  private pushPopup(text: string, x: number, y: number, color: string): void {
+    this.popups.push({ text, x, y, life: 52, color });
+  }
+
+  private sfx(name: SfxName): void {
+    this.audio.sfx(name);
+  }
+
+  // -------------------------------------------------------------------------
+  // tile collision
+  // -------------------------------------------------------------------------
+
+  private solidRect(x: number, y: number, w: number, h: number, ignorePlatforms = false): boolean {
+    if (x < A.PLAY_X || x + w > A.PLAY_X + A.PLAY_W) return true;
+    if (y < A.PLAY_Y) return true;
+    // One-way platforms: rising bodies pass straight through them, exactly as
+    // in the arcade original. The side walls and the HUD line always block.
+    if (ignorePlatforms) return false;
+    const tx0 = Math.floor((x - A.PLAY_X) / A.TILE);
+    const tx1 = Math.floor((x + w - 0.01 - A.PLAY_X) / A.TILE);
+    const ty0 = Math.floor((y - A.PLAY_Y) / A.TILE);
+    const ty1 = Math.floor((y + h - 0.01 - A.PLAY_Y) / A.TILE);
+    for (let ty = ty0; ty <= ty1; ty++) {
+      if (ty < 0) return true;
+      if (ty >= A.ROWS) continue;
+      for (let tx = tx0; tx <= tx1; tx++) {
+        if (tx < 0 || tx >= A.COLS) return true;
+        if (this.data.solids.has(ty * A.COLS + tx)) return true;
+      }
+    }
+    return false;
+  }
+
+  private moveBody(
+    b: { x: number; y: number; vx: number; vy: number },
+    w: number, h: number,
+  ): { ground: boolean; wall: boolean; ceil: boolean } {
+    let ground = false;
+    let wall = false;
+    let ceil = false;
+    const steps = Math.max(1, Math.ceil(Math.max(Math.abs(b.vx), Math.abs(b.vy))));
+    const dx = b.vx / steps;
+    const dy = b.vy / steps;
+    // A body that jumped up through a one-way platform can stall with its
+    // body inside the bricks. While it overlaps them, let it fall out again
+    // instead of pinning it there for good.
+    const embedded = this.solidRect(b.x, b.y, w, h);
+    // Resolve each axis on its own. A wall must not stop gravity: if it did,
+    // a body pressed against a ledge would hang in the air, stuck for good.
+    let hitX = false;
+    let hitY = false;
+    for (let i = 0; i < steps; i++) {
+      if (!hitX && dx !== 0) {
+        b.x += dx;
+        if (this.solidRect(b.x, b.y, w, h, embedded)) {
+          b.x -= dx;
+          wall = true;
+          hitX = true;
+          b.vx = 0;
+        }
+      }
+      if (!hitY && dy !== 0) {
+        b.y += dy;
+        if (this.solidRect(b.x, b.y, w, h, embedded || dy < 0)) {
+          b.y -= dy;
+          if (dy > 0) ground = true;
+          else ceil = true;
+          hitY = true;
+          b.vy = 0;
+        }
+      }
+      if (hitX && hitY) break;
+    }
+    return { ground, wall, ceil };
+  }
+
+  // Anything that falls through the opening in the bottom floor comes out of
+  // the opening at the top centre. Enemies always use the centre, so they can
+  // never land in a corner and stick there.
+  private wrap(e: { x: number; y: number; vy: number }, w = 16): void {
+    if (e.y > A.SCREEN_H) {
+      e.x = A.PLAY_X + A.PLAY_W / 2 - w / 2;
+      e.y = A.PLAY_Y + 2;
+      if (e.vy > 0) e.vy = Math.min(e.vy, 2);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // step
+  // -------------------------------------------------------------------------
+
+  private step(): void {
+    this.time += 1 / 60;
+    this.blink++;
+    if (this.shake > 0) this.shake = Math.max(0, this.shake - 0.35);
+    for (const p of this.particles) {
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vy += p.grav;
+      p.life--;
+    }
+    this.particles = this.particles.filter((p) => p.life > 0);
+    for (const p of this.popups) {
+      p.life--;
+      p.y -= 0.28;
+    }
+    this.popups = this.popups.filter((p) => p.life > 0);
+
+    if (this.paused) {
+      this.pressed.clear();
+      return;
+    }
+
+    if (this.mode === "title") {
+      this.stepTitle();
+    } else if (this.mode === "intro") {
+      this.modeTimer++;
+      if (this.modeTimer > 95) {
+        this.mode = "play";
+        this.modeTimer = 0;
+        if (this.pendingMusic) {
+          this.audio.music(this.pendingMusic);
+          this.pendingMusic = null;
+        }
+      }
+    } else if (this.mode === "play") {
+      this.stepPlay();
+    } else if (this.mode === "ascent") {
+      this.stepAscent();
+    } else if (this.mode === "gameover") {
+      this.modeTimer++;
+      if (this.pressed.has("Enter")) {
+        this.mode = "title";
+        this.audio.music("title");
+        this.seedTitle();
+      }
+    } else if (this.mode === "ending") {
+      this.modeTimer++;
+      this.stepTitleBubbles();
+      if (this.modeTimer > 260 && this.pressed.has("Enter")) {
+        this.mode = "title";
+        this.audio.music("title");
+        this.seedTitle();
+      }
+    }
+
+    this.pressed.clear();
+  }
+
+  private stepTitle(): void {
+    this.stepTitleBubbles();
+    if (this.pressed.has("ArrowUp") || this.pressed.has("ArrowDown") || this.pressed.has("KeyW")) {
+      this.selected = this.selected === 1 ? 2 : 1;
+      this.audio.sfx("coin");
+    }
+    if (this.pressed.has("Digit1")) {
+      this.selected = 1;
+      this.startGame(1);
+      return;
+    }
+    if (this.pressed.has("Digit2")) {
+      this.selected = 2;
+      this.startGame(2);
+      return;
+    }
+    if (this.pressed.has("Enter") || this.pressed.has("KeyX")) {
+      this.startGame(this.selected);
+    }
+  }
+
+  private stepTitleBubbles(): void {
+    for (const b of this.titleBubbles) {
+      b.y -= b.speed;
+      b.x += Math.sin(this.time * 0.8 + b.phase) * 0.25;
+      if (b.y < -10) {
+        b.y = A.SCREEN_H + 10;
+        b.x = rnd() * A.SCREEN_W;
+      }
+    }
+  }
+
+  private stepPlay(): void {
+    if (!this.data.boss && !this.cleared) {
+      const dt = 1 / 60;
+      if (this.frozenTimer > 0) this.frozenTimer -= dt;
+      else this.roundTime += dt;
+      this.levelTime += dt;
+      this.ghostClock += dt;
+      this.updateTempo();
+      if (this.roundTime > 38 && !this.hurry) {
+        this.hurry = true;
+        this.sfx("hurry");
+        this.banner = "HURRY UP!";
+        this.bannerTimer = 110;
+      }
+      if (this.hurry && this.roundTime > 44 && !this.skelSpawned) {
+        this.skelSpawned = true;
+        this.spawnSkel();
+      }
+    }
+    if (this.bannerTimer > 0) this.bannerTimer--;
+
+    for (const p of this.players) this.updatePlayer(p);
+    // The enemy loop already steps the skull (hp 99) once each frame. A second
+    // step here would double its speed and halve its pauses.
+    if (!this.cleared) this.updateEnemies();
+    this.updateBubbles();
+    this.updateShots();
+    if (!this.cleared) this.updateLetters();
+
+    // landed food, and popped monsters still flying
+    for (const d of this.drops) {
+      if (d.landed) continue;
+      if (d.fly) {
+        d.flyT = (d.flyT ?? 0) + 1;
+        d.t++;
+        d.vy = Math.min(3.2, d.vy + 0.09);
+        if (d.flyT < (d.flyMin ?? 150)) {
+          // It bounces around the open screen. Bricks and platforms never
+          // throw it off its path.
+          d.x += d.vx;
+          d.y += d.vy;
+          if (d.x <= A.PLAY_X + 2) {
+            d.x = A.PLAY_X + 2;
+            d.vx = Math.abs(d.vx);
+          }
+          if (d.x >= A.PLAY_X + A.PLAY_W - 18) {
+            d.x = A.PLAY_X + A.PLAY_W - 18;
+            d.vx = -Math.abs(d.vx);
+          }
+          if (d.y <= A.PLAY_Y + 2) {
+            d.y = A.PLAY_Y + 2;
+            d.vy = Math.abs(d.vy) * 0.5;
+          }
+          if (d.y >= A.SCREEN_H - 18) {
+            d.y = A.SCREEN_H - 18;
+            d.vy = -1.5 - rnd() * 0.4;
+            if (rnd() < 0.35) d.vx = -d.vx;
+          }
+          continue;
+        }
+        // Time is up: it comes down and settles on the first surface below.
+        const box = { x: d.x, y: d.y, vx: 0, vy: d.vy };
+        const res = this.moveBody(box, 14, 14);
+        d.x = box.x;
+        d.y = box.y;
+        if (res.ground) this.landDrop(d);
+        if (d.landed) continue;
+        d.x = clamp(d.x, A.PLAY_X + 2, A.PLAY_X + A.PLAY_W - 18);
+        d.y = clamp(d.y, A.PLAY_Y + 2, A.SCREEN_H - 18);
+        if (d.y >= A.SCREEN_H - 18) {
+          const spot = this.landingSpot(d.x);
+          d.x = spot.x;
+          d.y = spot.y;
+          this.landDrop(d);
+        }
+        continue;
+      }
+      const box = { x: d.x, y: d.y, vx: d.vx, vy: d.vy };
+      d.vy = Math.min(4.5, d.vy + 0.22);
+      const res = this.moveBody(box, 14, 14);
+      d.x = box.x;
+      d.y = box.y;
+      if (res.ground) this.landDrop(d);
+      d.x = clamp(d.x, A.PLAY_X + 2, A.PLAY_X + A.PLAY_W - 18);
+      d.y = clamp(d.y, A.PLAY_Y + 2, A.SCREEN_H - 18);
+      if (!d.landed && d.y >= A.SCREEN_H - 18) {
+        const spot = this.landingSpot(d.x);
+        d.x = spot.x;
+        d.y = spot.y;
+        this.landDrop(d);
+      }
+    }
+
+    // player collectibles
+    for (const p of this.players) {
+      if (!p.alive) continue;
+      const pb: Box = { x: p.x + 2, y: p.y + 2, w: 12, h: 14 };
+      for (const d of this.drops) {
+        if (d.fly) continue;
+        if (overlap(pb, { x: d.x + 1, y: d.y + 1, w: 14, h: 14 })) {
+          d.t = -999;
+          this.collectDrop(d, p);
+        }
+      }
+      for (const b of this.bubbles) {
+        if (b.popped || !b.letter) continue;
+        if (overlap(pb, { x: b.x + 2, y: b.y + 2, w: 12, h: 12 })) {
+          b.popped = true;
+          this.gotLetter(b.letter, p);
+        }
+      }
+    }
+    this.drops = this.drops.filter((d) => d.t > -500);
+
+    // expire drops
+    for (const d of this.drops) {
+      if (d.landed) d.t++;
+    }
+    this.drops = this.drops.filter((d) => d.t < 60 * 16);
+
+    if (this.trapComboTimer > 0) this.trapComboTimer--;
+    else this.trapCombo = 0;
+
+    // The round is won, but the dragon gets five seconds to grab the fruit.
+    if (this.cleared) {
+      // The dragon picks its food. The ride up waits while a blue monster is
+      // still in the air, then gives a short last chance.
+      if (this.drops.some((d) => d.fly)) this.clearTimer = Math.max(this.clearTimer, 150);
+      if (--this.clearTimer <= 0) this.startAscent();
+      return;
+    }
+
+    // The Skel-Monsta (hp 99) and the ghost are hazards, not targets. They
+    // must not stop the round from clearing when every monster is gone.
+    const normalLeft = this.enemies.some((e) => e.alive && e.hp !== 99 && !e.ghost);
+    if (!normalLeft && this.bubbles.every((b) => !b.enemy) && !this.data.boss) {
+      this.completeRound();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // player
+  // -------------------------------------------------------------------------
+
+  private updatePlayer(p: Player): void {
+    if (p.cooldown > 0) p.cooldown--;
+    if (p.blowTimer > 0) p.blowTimer--;
+    if (p.strike > 0) p.strike--;
+    if (p.invuln > 0) p.invuln--;
+    if (p.boost > 0) p.boost--;
+
+    if (!p.alive) {
+      // The dragon spins where it stands, then goes out like a balloon.
+      p.deathTimer--;
+      p.vy = 0;
+      if (p.deathTimer <= 0) {
+        const col = LOOK_COLOR[LOOK_OF(p.index)];
+        this.burst(p.x + 8, p.y + 8, col);
+        for (let i = 0; i < 10; i++) {
+          const a = (i / 10) * Math.PI * 2;
+          this.particles.push({
+            x: p.x + 8, y: p.y + 8, vx: Math.cos(a) * 1.5, vy: Math.sin(a) * 1.5 - 0.4,
+            life: 22, max: 22, color: "#ffffff", size: 1, grav: 0.03,
+          });
+        }
+        this.sfx("pop");
+        this.shake = 3;
+        this.afterDeath(p);
+      }
+      return;
+    }
+
+    const left = p.index === 0 ? this.keys.has("ArrowLeft") : this.keys.has("KeyA");
+    const right = p.index === 0 ? this.keys.has("ArrowRight") : this.keys.has("KeyD");
+    const jumpKey = p.index === 0 ? "KeyZ" : "KeyK";
+    const blowKey = p.index === 0 ? "KeyX" : "KeyL";
+
+    const speed = p.boost > 0 ? 1.8 : PLAYER_SPEED;
+    if (left && !right) {
+      p.vx = -speed;
+      p.dir = -1;
+    } else if (right && !left) {
+      p.vx = speed;
+      p.dir = 1;
+    } else {
+      p.vx = 0;
+    }
+
+    if (this.pressed.has(jumpKey) && p.onGround) {
+      p.vy = -4.35;
+      p.onGround = false;
+      p.jumping = true;
+      this.sfx("jump");
+      this.dust(p.x + 8, p.y + 16, 3, "#8899cc");
+    }
+
+    if (this.pressed.has(blowKey) && p.cooldown <= 0) this.blow(p);
+
+    p.vy = Math.min(5, p.vy + 0.26);
+    const prevFeet = p.y + 16;
+    const box = { x: p.x + 2, y: p.y + 1, vx: p.vx, vy: p.vy };
+    const res = this.moveBody(box, 12, 14);
+    p.x = box.x - 2;
+    p.y = box.y - 1;
+    p.vy = box.vy;
+    p.onGround = false;
+    if (res.ground) {
+      p.vy = 0;
+      p.onGround = true;
+    }
+    if (this.solidRect(p.x + 3, p.y + 16, 10, 1)) {
+      p.onGround = true;
+      if (p.vy > 0) p.vy = 0;
+    }
+    if (p.onGround) p.jumping = false;
+
+    // Landing on a bubble pops it. Holding jump turns the bubble into a
+    // trampoline instead. Nothing bounces by default.
+    if (p.vy >= 0) {
+      for (const b of this.bubbles) {
+        if (b.popped || b.t < 10) continue;
+        if (b.x + 15 > p.x + 2 && b.x + 1 < p.x + 14) {
+          const feet = p.y + 16;
+          if (prevFeet <= b.y + 1 && feet >= b.y - 1 && feet <= b.y + 8) {
+            if (this.keys.has(jumpKey)) {
+              p.y = b.y - 16;
+              p.vy = -3.4;
+              p.onGround = false;
+              p.jumping = true;
+              this.sfx("jump");
+            } else {
+              this.popBubble(b, p.index, p);
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    p.y = Math.max(A.PLAY_Y, p.y);
+
+    // Only the spiked back bursts bubbles, and only when the bubble is
+    // really behind the dragon. Jumping up under a bubble must not pop it.
+    const backX = p.dir > 0 ? p.x - 1 : p.x + 11;
+    for (const b of this.bubbles) {
+      if (b.popped || b.t < 10) continue;
+      const bb = { x: b.x + 1, y: b.y + 1, w: 14, h: 14 };
+      const behind = p.dir > 0 ? b.x + 8 < p.x + 8 : b.x + 8 > p.x + 8;
+      const atTorso = Math.abs((b.y + 8) - (p.y + 8)) < 12;
+      if (behind && atTorso && overlap({ x: backX, y: p.y + 3, w: 5, h: 11 }, bb)) {
+        // Only one bubble per frame: no chain pop from one touch.
+        this.popBubble(b, p.index, p);
+        break;
+      }
+      // A bubble that touches the dragon slides off it and keeps its own
+      // course. It never stops and never parks on the sprite.
+      if (b.travel > 0 && overlap({ x: p.x + 2, y: p.y + 1, w: 12, h: 14 }, bb)) {
+        const toward = b.vx > 0 ? b.x + 8 < p.x + 8 : b.vx < 0 ? b.x + 8 > p.x + 8 : false;
+        if (toward) this.slideBubbleOff(b, p);
+      }
+    }
+
+    // death by monster
+    if (p.invuln <= 0) {
+      for (const e of this.enemies) {
+        if (!e.alive) continue;
+        if (overlap({ x: p.x + 2, y: p.y + 2, w: 12, h: 13 }, { x: e.x, y: e.y, w: e.w, h: e.h })) {
+          // Only the first frames of a blow, and only a monster in front,
+          // beat the touch. Holding the button gives no safety.
+          const inFront = p.dir > 0 ? e.x + e.w / 2 > p.x + 8 : e.x + e.w / 2 < p.x + 8;
+          if (p.strike > 0 && inFront && !e.boss && !e.ghost && e.hp !== 99) {
+            this.trapTouch(e, p);
+            continue;
+          }
+          // The ghost leaves after a kill, and its clock starts again.
+          if (e.ghost) this.banishGhost();
+          this.killPlayer(p);
+          return;
+        }
+      }
+      for (const s of this.shots) {
+        if (s.friendly) continue;
+        if (overlap({ x: p.x + 3, y: p.y + 2, w: 10, h: 12 }, { x: s.x + 2, y: s.y + 2, w: 8, h: 8 })) {
+          this.killPlayer(p);
+          return;
+        }
+      }
+    }
+
+    this.wrap(p, 16);
+
+    // animation
+    if (p.blowTimer > 0) p.pose = "blow";
+    else if (!p.onGround) p.pose = "jump";
+    else if (Math.abs(p.vx) > 0.1) {
+      p.anim += 0.12 + Math.abs(p.vx) * 0.02;
+      p.pose = Math.floor(p.anim) % 2 === 0 ? "walk0" : "walk1";
+    } else {
+      p.anim += 0.03;
+      p.pose = Math.floor(p.anim) % 2 === 0 ? "walk0" : "walk1";
+    }
+  }
+
+  private blow(p: Player): void {
+    // There is no hard limit. When eight unpopped bubbles are already out,
+    // the first one bursts to make room. It bursts alone: no chain.
+    // Never burst a bubble that is already out, even when many are near the
+    // dragon: the mouth is full and the blow waits.
+    const mine = this.bubbles.filter(
+      (b) => b.owner === p.index && !b.popped && !b.letter && !b.enemy,
+    );
+    // Eight bubbles are the limit. The ninth blow comes out, and the first of
+    // the eight bursts to make room.
+    if (mine.length >= 8) this.popBubble(mine[0], p.index, p);
+    p.blowTimer = 12;
+    p.strike = 4;
+    p.cooldown = 13;
+    this.blowCount++;
+    const bx = p.dir > 0 ? p.x + 13 : p.x - 9;
+    const b: Bubble = {
+      x: bx,
+      y: p.y + 4,
+      vx: p.dir * 1.7,
+      vy: 0,
+      t: 0,
+      travel: 24,
+      look: LOOK_OF(p.index),
+      owner: p.index,
+      popped: false,
+    };
+    this.bubbles.push(b);
+    this.sfx("blow");
+    // Facing a wall: the bubble has no room to come out, so it bursts. Check
+    // only the strip at mouth height: a floor or a low platform below the
+    // mouth must not stop the blow.
+    const frontX = p.dir > 0 ? bx + 14 : bx;
+    if (this.solidRect(frontX, p.y + 5, 2, 9)) this.popBubble(b, p.index, p);
+  }
+
+  // A monster that touches the dragon during a blow is bubbled on the spot.
+  private trapTouch(e: Enemy, p: Player): void {
+    e.alive = false;
+    this.bubbles.push({
+      x: e.x - 1,
+      y: e.y - 1,
+      vx: 0,
+      vy: -0.35,
+      t: 0,
+      travel: 0,
+      look: LOOK_OF(p.index),
+      owner: p.index,
+      popped: false,
+      enemy: { kind: e.kind, angry: e.angry },
+    });
+    this.sfx("trap");
+    this.shake = 3;
+  }
+
+  private killPlayer(p: Player): void {
+    if (!p.alive) return;
+    p.alive = false;
+    p.deathTimer = 100;
+    p.vy = 0;
+    p.pose = "dead";
+    this.sfx("death");
+    this.shake = 4;
+    this.dust(p.x + 8, p.y + 8, 8, "#ff8fb8");
+  }
+
+  private afterDeath(p: Player): void {
+    p.lives--;
+    if (p.lives <= 0) {
+      p.lives = 0;
+      p.alive = false;
+      if (this.players.every((pl) => pl.lives <= 0)) {
+        this.mode = "gameover";
+        this.modeTimer = 0;
+        this.audio.music("none");
+      }
+      return;
+    }
+    const s = PLAYER_SPAWN[p.index];
+    p.x = A.PLAY_X + s[0] * A.TILE;
+    p.y = A.PLAY_Y + s[1] * A.TILE - 16;
+    p.vx = 0;
+    p.vy = 0;
+    p.alive = true;
+    p.invuln = 120;
+    p.pose = "walk0";
+    p.jumping = false;
+  }
+
+  // -------------------------------------------------------------------------
+  // enemies
+  // -------------------------------------------------------------------------
+
+  private updateEnemies(): void {
+    this.stepWhiteSquads();
+    const alive = this.enemies.filter((e) => e.alive && !e.boss);
+    for (const e of this.enemies) {
+      if (!e.alive) continue;
+      if (e.hp === 99) {
+        this.updateSkelEntity(e);
+        continue;
+      }
+      if (e.ghost) {
+        e.t++;
+        e.frame = Math.floor(e.t / 10) % 2;
+        this.updateGhost(e);
+        continue;
+      }
+      if (!e.boss && alive.length === 1 && !e.angry) {
+        e.t++;
+        if (e.t > 50) e.angry = true;
+      }
+      e.t++;
+      e.frame = Math.floor(e.t / 10) % 2;
+      if (e.hurt > 0) e.hurt--;
+      const nearest = this.nearestPlayer(e.x, e.y);
+      switch (e.kind) {
+        case "monsta":
+          this.updateFlyer(e, nearest);
+          break;
+        case "invader":
+          this.updateInvader(e, nearest);
+          break;
+        case "banebou":
+          this.updateBouncer(e, nearest);
+          break;
+        case "pulpul":
+          this.updateHopper(e, nearest);
+          break;
+        case "zenchan":
+          this.updateWhite(e, nearest);
+          break;
+        case "drunk":
+          this.updateDrunk(e, nearest);
+          break;
+      }
+      if (e.boss) this.updateBoss(e, nearest);
+      this.wrap(e, e.w);
+      // Keep every monster fully inside the playfield. A body above the HUD
+      // line cannot move at all, so it would look stuck on the edge.
+      e.x = clamp(e.x, A.PLAY_X, A.PLAY_X + A.PLAY_W - e.w);
+      // No bottom clamp: a monster below the floor must reach the wrap line
+      // and come back out of the top opening.
+      e.y = Math.max(A.PLAY_Y, e.y);
+    }
+    this.enemies = this.enemies.filter((e) => e.alive);
+  }
+
+  private nearestPlayer(x: number, y: number): Player | null {
+    let best: Player | null = null;
+    let bestD = Infinity;
+    for (const p of this.players) {
+      if (!p.alive) continue;
+      const d = Math.abs(p.x - x) + Math.abs(p.y - y);
+      if (d < bestD) {
+        bestD = d;
+        best = p;
+      }
+    }
+    return best;
+  }
+
+  private solidAbove(e: Enemy): boolean {
+    for (let d = 8; d <= 40; d += 8) {
+      const y = e.y + e.h - d;
+      if (y < A.PLAY_Y) break;
+      if (this.solidRect(e.x + 2, y, e.w - 4, 1)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * The white monsters patrol as mirrored pairs. The pair shares one
+   * direction: the left one walks right while the right one walks left.
+   */
+  private pairWhiteSquads(): void {
+    this.whiteSquads = [];
+    const whites = this.enemies
+      .filter((e) => e.kind === "zenchan" && !e.boss && !e.ghost && e.hp !== 99)
+      .sort((a, b) => a.x - b.x);
+    for (let i = 0; i < whites.length; i++) {
+      const partner = whites.length - 1 - i;
+      if (i > partner) continue;
+      const squad = this.whiteSquads.length;
+      this.whiteSquads.push({ dir: 1, look: 0, jump: 0, up: false });
+      whites[i].squad = squad;
+      whites[i].side = 1;
+      if (partner !== i) {
+        whites[partner].squad = squad;
+        whites[partner].side = -1;
+      }
+    }
+  }
+
+  /**
+   * One decision per pair each frame: what it sees and whether to climb.
+   * Every member then moves on its own, at the same pace and mirrored.
+   */
+  private stepWhiteSquads(): void {
+    for (const g of this.whiteSquads) {
+      if (g.look > 0) g.look--;
+      if (g.jump > 0) g.jump--;
+      g.up = false;
+    }
+    for (const e of this.enemies) {
+      if (!e.alive || e.kind !== "zenchan" || e.ghost || e.boss || e.hp === 99) continue;
+      const g = this.whiteSquads[e.squad ?? 0];
+      if (!g) continue;
+      const target = this.nearestPlayer(e.x, e.y);
+      if (!target) continue;
+      // It sees the dragon: it turns and looks the other way. The partner
+      // mirrors the turn, so the pair keeps its mirrored step.
+      if (g.look <= 0 && this.whiteSees(e, target)) {
+        g.dir *= -1;
+        g.look = 80;
+        e.turn = 10;
+      }
+      // A dragon above makes the pair climb towards it.
+      if (target.y + 12 < e.y && Math.abs(target.x - e.x) < 72 && this.solidAbove(e)) {
+        g.up = true;
+      }
+    }
+  }
+
+  /** The dragon on its own level, in front, and close enough to see. */
+  private whiteSees(e: Enemy, target: Player | null): boolean {
+    if (!target) return false;
+    if (Math.abs(target.y + 8 - (e.y + e.h / 2)) > 22) return false;
+    const dx = target.x + 7 - (e.x + e.w / 2);
+    if (Math.abs(dx) > 200 || Math.abs(dx) < 12) return false;
+    return Math.sign(dx) === e.dir;
+  }
+
+  /**
+   * A white monster patrols, it does not hunt. It walks towards the bottom
+   * platform in a mirrored pair, turns away from a dragon it can see, climbs
+   * when the dragon is above it, and walks off ledges to look further down.
+   */
+  private updateWhite(e: Enemy, target: Player | null): void {
+    const g = e.squad !== undefined ? this.whiteSquads[e.squad] : undefined;
+    const sp = WHITE_SPEED * (e.angry ? 1.85 : 1);
+    // It never shuffles or stalls: the pair steps at one steady pace.
+    e.rest = 0;
+    e.dir = g ? (e.side ?? 1) * g.dir : e.dir;
+    e.vx = e.dir * sp;
+    e.vy = Math.min(4, e.vy + 0.22);
+    const box = { x: e.x, y: e.y, vx: e.vx, vy: e.vy };
+    const res = this.moveBody(box, e.w, e.h);
+    e.x = box.x;
+    e.y = box.y;
+    e.vy = box.vy;
+    e.onGround = res.ground || this.solidRect(e.x + 2, e.y + e.h, e.w - 4, 1);
+    if (res.ground) {
+      e.vy = 0;
+      // Settle a moment after a landing, then climb again if it must.
+      if (g) g.jump = Math.max(g.jump, 8);
+    }
+    if (res.wall) {
+      // The pair turns as one, so it stays mirrored.
+      if (g) g.dir *= -1;
+      else e.dir *= -1;
+      e.vx = 0;
+    }
+    // A ledge never turns it. It walks off and patrols the platform below.
+    const climb = g ? g.up && g.jump <= 0 : !!target && target.y + 12 < e.y;
+    if (e.onGround && climb && this.solidAbove(e)) {
+      e.vy = -4.6;
+      e.onGround = false;
+    }
+  }
+
+  /**
+   * The drunk bottle stumbles along the floor. It lurches, weaves, and turns
+   * around on its own after a while. It keeps no platform in mind, so it walks
+   * off a ledge and drops. A dragon within a bottle's length pulls it in for a
+   * moment; apart from that it pays the dragon no attention.
+   */
+  private updateDrunk(e: Enemy, target: Player | null): void {
+    // The Super Drunk is a boss: it keeps its own fight.
+    if (e.boss) return;
+    if (e.rest === undefined) e.rest = 0;
+    if (e.sleep === undefined) e.sleep = 0;
+    // Fallen over: it lies still for five seconds, then gets up.
+    if (e.sleep > 0) {
+      e.sleep--;
+      e.vx = 0;
+      e.vy = Math.min(4, e.vy + 0.22);
+      const box = { x: e.x, y: e.y, vx: 0, vy: e.vy };
+      const res = this.moveBody(box, e.w, e.h);
+      e.x = box.x;
+      e.y = box.y;
+      e.vy = box.vy;
+      e.onGround = res.ground || this.solidRect(e.x + 2, e.y + e.h, e.w - 4, 1);
+      if (res.ground) e.vy = 0;
+      if (e.sleep === 0) e.hop = 40;
+      return;
+    }
+    // One stumble lasts about one and a half seconds, then it turns around.
+    if (e.hop <= 0) {
+      e.hop = 70 + Math.floor(rnd() * 60);
+      e.dir *= -1;
+      // Now and then the bottle tips over instead of turning.
+      if (rnd() < 0.18) {
+        e.sleep = DRUNK_SLEEP;
+        e.vx = 0;
+        return;
+      }
+    }
+    e.hop--;
+    // A short lurch every half second, then a slow shuffle.
+    const lurch = e.hop % 40 < 8 ? 1.55 : 1;
+    if (e.rest > 0) {
+      // It bumped a wall: it stops, wobbles, then goes the other way.
+      e.rest--;
+      e.vx = 0;
+    } else {
+      const sp = DRUNK_SPEED * (e.angry ? 1.5 : 1) * lurch;
+      // The weave: the bottle leans a little against its own step.
+      const weave = e.hop % 24 < 12 ? 0.06 : -0.06;
+      e.vx = e.dir * sp + weave;
+    }
+    // A dragon close by pulls it in. It forgets the dragon as soon as it moves.
+    if (target) {
+      const dx = target.x + 7 - (e.x + 7);
+      const dy = target.y + 8 - (e.y + 8);
+      if (Math.abs(dx) < 44 && Math.abs(dy) < 20) e.dir = dx > 0 ? 1 : -1;
+    }
+    e.vy = Math.min(4, e.vy + 0.22);
+    const box = { x: e.x, y: e.y, vx: e.vx, vy: e.vy };
+    const res = this.moveBody(box, e.w, e.h);
+    e.x = box.x;
+    e.y = box.y;
+    e.vy = box.vy;
+    e.onGround = res.ground || this.solidRect(e.x + 2, e.y + e.h, e.w - 4, 1);
+    if (res.ground) e.vy = 0;
+    if (res.wall) {
+      // No platform edge check: a drunk walks straight off a ledge.
+      e.dir *= -1;
+      e.vx = 0;
+      e.rest = 14;
+    }
+  }
+
+  private updateFlyer(e: Enemy, target: Player | null): void {
+    const sp = e.angry ? 0.96 : 0.64;
+    if (e.t % 140 === 0 && target) {
+      e.dir = target.x > e.x ? 1 : -1;
+      e.vy = target.y > e.y ? 0.7 : -0.7;
+    }
+    if (e.vx === 0 && e.vy === 0) {
+      e.vx = e.dir * sp;
+      e.vy = 0.6;
+    }
+    e.vx = Math.sign(e.vx || e.dir) * sp;
+    e.vy = Math.sign(e.vy) * sp * 0.7;
+    const box = { x: e.x, y: e.y, vx: e.vx, vy: e.vy };
+    const res = this.moveBody(box, e.w, e.h);
+    e.x = box.x;
+    e.y = box.y;
+    if (res.wall) e.vx *= -1;
+    if (res.ground || res.ceil) e.vy *= -1;
+  }
+
+  private updateInvader(e: Enemy, target: Player | null): void {
+    const sp = e.angry ? 0.76 : 0.44;
+    if (target) e.dir = target.x > e.x ? 1 : -1;
+    const box = { x: e.x, y: e.y, vx: e.dir * sp, vy: Math.sin(e.t / 30) * 0.55 };
+    const res = this.moveBody(box, e.w, e.h);
+    e.x = box.x;
+    e.y = box.y;
+    if (res.wall) e.dir *= -1;
+    e.shoot--;
+    if (e.shoot <= 0 && target) {
+      e.shoot = 130;
+      this.shots.push({ kind: "laser", x: e.x + 6, y: e.y + 9, vx: 0, vy: 2.4, t: 0 });
+    }
+  }
+
+  private updateBouncer(e: Enemy, target: Player | null): void {
+    const sp = e.angry ? 0.92 : 0.4;
+    if (e.rest === undefined) e.rest = 0;
+    if (e.rest > 0) e.rest--;
+    if (e.onGround && e.rest <= 0) {
+      e.vy = -2.8;
+      e.onGround = false;
+    }
+    e.vy = Math.min(4, e.vy + 0.22);
+    if (target && e.t % 70 === 0) e.dir = target.x > e.x ? 1 : -1;
+    const box = { x: e.x, y: e.y, vx: e.dir * sp, vy: e.vy };
+    const res = this.moveBody(box, e.w, e.h);
+    e.x = box.x;
+    e.y = box.y;
+    e.vy = box.vy;
+    if (res.ground) {
+      e.vy = 0;
+      e.onGround = true;
+      // It rests on the floor for a moment before the next bounce.
+      if (e.rest <= 0) e.rest = 18;
+    }
+    if (res.wall) e.dir *= -1;
+  }
+
+  private updateHopper(e: Enemy, target: Player | null): void {
+    e.vy = Math.min(4, e.vy + 0.24);
+    if (e.onGround) {
+      e.hop--;
+      e.vx = 0;
+      if (e.hop <= 0) {
+        e.hop = 45;
+        e.vy = -2.5;
+        e.onGround = false;
+        if (target) e.dir = target.x > e.x ? 1 : -1;
+        e.vx = e.dir * (e.angry ? 0.84 : 0.52);
+      }
+    }
+    const box = { x: e.x, y: e.y, vx: e.vx, vy: e.vy };
+    const res = this.moveBody(box, e.w, e.h);
+    e.x = box.x;
+    e.y = box.y;
+    e.vy = box.vy;
+    if (res.ground) {
+      e.vy = 0;
+      e.onGround = true;
+    }
+    if (res.wall) e.dir *= -1;
+  }
+
+  private updateBoss(e: Enemy, target: Player | null): void {
+    const sp = (e.hp === 3 ? 0.27 : e.hp === 2 ? 0.42 : 0.6) * (e.hurt > 0 ? 1.4 : 1);
+    if (target) e.dir = target.x + 6 > e.x ? 1 : -1;
+    e.vy = Math.min(4, e.vy + 0.2);
+    if (e.onGround && e.t % (e.hp >= 2 ? 130 : 95) === 0) {
+      e.vy = -4.4;
+      e.onGround = false;
+    }
+    const box = { x: e.x, y: e.y, vx: e.dir * sp, vy: e.vy };
+    const res = this.moveBody(box, e.w, e.h);
+    e.x = box.x;
+    e.y = box.y;
+    e.vy = box.vy;
+    e.onGround = res.ground || this.solidRect(e.x + 2, e.y + e.h, e.w - 4, 1);
+    if (res.ground) e.vy = 0;
+    if (res.wall) e.dir *= -1;
+
+    e.shoot--;
+    if (e.shoot <= 0 && target) {
+      e.shoot = 85;
+      this.shots.push({ kind: "bottle", x: e.x + (e.dir > 0 ? e.w : -6), y: e.y + 10, vx: e.dir * 2.2, vy: 0, t: 0 });
+      this.sfx("boss");
+    }
+  }
+
+  /** Long levels speed the music up. At three minutes the ghost arrives. */
+  private updateTempo(): void {
+    if (this.darkLeft > 0) {
+      this.darkLeft--;
+      if (this.darkLeft === 0) {
+        this.setTempo(2);
+        this.audio.music(this.data.boss ? "boss" : "game");
+      }
+    }
+    if (this.ghostSpawned) return;
+    if (this.levelTime >= TEMPO_1_TIME && this.tempo < 1.2) this.setTempo(1.2);
+    if (this.levelTime >= TEMPO_2_TIME && this.tempo < 1.5) this.setTempo(1.5);
+    if (this.ghostClock >= GHOST_TIME) {
+      this.ghostSpawned = true;
+      this.spawnGhost();
+      this.audio.music("dark");
+      this.darkLeft = DARK_TIME;
+    }
+  }
+
+  private setTempo(rate: number): void {
+    this.tempo = rate;
+    this.audio.setRate(rate);
+  }
+
+  private spawnGhost(): void {
+    this.enemies.push({
+      kind: "zenchan", x: A.PLAY_X + A.PLAY_W / 2 - 7, y: A.PLAY_Y + 2,
+      vx: 0, vy: 0, w: 14, h: 14,
+      dir: 1, onGround: false, t: 0, frame: 0, angry: false, shoot: 9999,
+      alive: true, boss: false, hp: 1, hurt: 0, hop: 0, turn: 0,
