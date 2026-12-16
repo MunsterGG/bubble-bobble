@@ -1,0 +1,52 @@
+name: Join split files and build site
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  join-and-build:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fix sprite details and join split game source
+        run: |
+          set -euo pipefail
+          sed -i '/^      rect(g, 6, 13 + shift, 2, 1, "#c8c8e8");$/d' src/sprites.ts
+          sed -i 's|^  E: "11111/10000/10000/11110/10000/10000/10000",$|  E: "11111/10000/10000/11110/10000/10000/11111",|' src/sprites.ts
+          if [ -f src/game.ts.part1 ] && [ -f src/game.ts.part2 ]; then
+            cat src/game.ts.part1 src/game.ts.part2 > src/game.ts
+            rm -f src/game.ts.part1 src/game.ts.part2
+          fi
+          rm -f .github/workflows/join-and-build.yml
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install and build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Commit joined source and built site
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+            exit 0
+          fi
+          git commit -m "Join game source and add built site"
+          git push origin HEAD:main
