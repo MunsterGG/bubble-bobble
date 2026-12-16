@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#05060c" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7' fill='%23000' stroke='%2335ff7a' stroke-width='2'/%3E%3Ccircle cx='5' cy='5' r='1.4' fill='%23fff'/%3E%3C/svg%3E" />
+    <title>Bubble Bobble II: Bubble Tide</title>
+    <meta name="description" content="A fan-made sequel to Bubble Bobble. Blow bubbles, trap monsters, ride the tide." />
+    <script type="module" crossorigin src="/assets/index-Du93KhBM.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-CIMwoC79.css">
+  </head>
+  <body>
+    <main class="cabinet">
+      <div class="marquee" aria-hidden="true">
+        <span class="marquee-bubble b1"></span>
+        <span class="marquee-bubble b2"></span>
+        <span class="marquee-bubble b3"></span>
+        <span class="marquee-bubble b4"></span>
+        <div class="marquee-title">BUBBLE&nbsp;BOBBLE&nbsp;II</div>
+        <div class="marquee-sub">BUBBLE&nbsp;TIDE</div>
+      </div>
+
+      <div class="screen-frame">
+        <div class="screen" id="screen">
+          <canvas id="game" width="256" height="224" aria-label="Bubble Bobble II game screen"></canvas>
+          <div class="crt" aria-hidden="true"></div>
+        </div>
+      </div>
+
+      <div class="touch-controls" id="touch-controls" aria-label="Touch controls">
+        <div class="touch-row top">
+          <button class="touch-btn start" data-start="1" type="button">START 1P</button>
+          <button class="touch-btn" data-key="KeyP" type="button">PAUSE</button>
+          <button class="touch-btn" data-key="KeyM" type="button">SOUND</button>
+        </div>
+        <div class="touch-row main">
+          <div class="touch-pad">
+            <button class="touch-btn move" data-key="ArrowLeft" type="button" aria-label="Move left">&#9664;</button>
+            <button class="touch-btn move" data-key="ArrowRight" type="button" aria-label="Move right">&#9654;</button>
+          </div>
+          <div class="touch-actions">
+            <button class="touch-btn jump" data-key="KeyZ" type="button">JUMP</button>
+            <button class="touch-btn bubble" data-key="KeyX" type="button">BUBBLE</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="controls">
+        <div class="controls-row">
+          <span class="tag p1">1P</span>
+          <span class="keys"><kbd>←</kbd><kbd>→</kbd> move · <kbd>Z</kbd> jump · <kbd>X</kbd> bubble</span>
+        </div>
+        <div class="controls-row">
+          <span class="tag p2">2P</span>
+          <span class="keys"><kbd>A</kbd><kbd>D</kbd> move · <kbd>K</kbd> jump · <kbd>L</kbd> bubble</span>
+        </div>
+        <div class="controls-row small">
+          <span class="keys"><kbd>ENTER</kbd> start · <kbd>P</kbd> pause · <kbd>M</kbd> mute</span>
+        </div>
+      </div>
+    </main>
+  </body>
+</html>
